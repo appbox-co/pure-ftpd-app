@@ -420,19 +420,28 @@ def subuser_check(label, name, ip):
            r.stderr.strip()[-300:])
         reply = login_result(ip, 'gatefile')
         ok(f'{label}: its login is refused with 421', reply.startswith('421'), reply)
-        run_script(name, '/scripts/deluser.sh', 'gatefile')
-        docker('exec', name, 'rm', '/home/ftpusers/default/notafolder')
         ok(f'{label}: still nothing owned by uid 1001', owned_by_1001(name) == [], ' '.join(owned_by_1001(name)))
+        # gatefile stays for the restart: its folder still can't be created
+        # there, and the server must start anyway.
     except Exception as e:
         ok(f'{label}: additional users', False, f'{type(e).__name__}: {e}')
 
 
 def restart_home_check(label, name, ip):
-    """The read-only folder removed before the restart is back as 1000:1000."""
+    """After a restart, using the users subuser_check left behind.
+
+    subuser_check deleted gatero's folder shared/readonly and left gatefile,
+    whose folder notafolder/sub cannot be created. The start must have
+    re-created the first as 1000:1000 and started despite the second.
+    """
     ok(f'{label}: start creates the missing read-only folder as 1000:1000',
        owner(name, 'shared/readonly') == '1000:1000 755', owner(name, 'shared/readonly'))
     read_only_session(label, ip, 'gatero', name, 'shared/readonly')
     ok(f'{label}: nothing owned by uid 1001', owned_by_1001(name) == [], ' '.join(owned_by_1001(name)))
+    reply = login_result(ip, 'gatefile')
+    ok(f'{label}: login whose folder cannot be created still refused with 421', reply.startswith('421'), reply)
+    run_script(name, '/scripts/deluser.sh', 'gatefile')
+    docker('exec', name, 'rm', '/home/ftpusers/default/notafolder')
 
 
 def fixture(home):
@@ -483,11 +492,16 @@ try:
         ok('baseline: login and PASV listing', True)
     except Exception as e:
         ok('baseline: login and PASV listing', False, f'{type(e).__name__}: {e}')
-    # A read-only user the baseline added and that has not logged in yet:
-    # the baseline leaves its folder to -j.
-    r = run_script(name, '/scripts/adduser.sh', 'gatero', sub_password, 'shared/readonly', '1')
-    ok('baseline: adduser.sh read-only user', r.returncode == 0, r.stderr.strip()[-300:])
-    ok('baseline: adduser.sh leaves the folder missing', owner(name, 'shared') == 'missing', owner(name, 'shared'))
+    # A read-only user that an image before 1.0.52-6 added and that has not
+    # logged in yet: those images left its folder to -j. Added with pure-pw
+    # directly, so the test does not depend on the baseline's scripts.
+    r = run_script(name, '/bin/sh', '-c',
+                   'printf "%s\\n%s\\n" "$1" "$1" | pure-pw useradd gatero -f /etc/pure-ftpd/passwd/pureftpd.passwd'
+                   ' -m -d /home/ftpusers/default/shared/readonly -u 1001 -g 1000'
+                   ' && pure-pw mkdb /etc/pure-ftpd/pureftpd.pdb -f /etc/pure-ftpd/passwd/pureftpd.passwd',
+                   'sh', sub_password)
+    ok('baseline: legacy read-only user added', r.returncode == 0, r.stderr.strip()[-300:])
+    ok('baseline: its folder does not exist', owner(name, 'shared') == 'missing', owner(name, 'shared'))
     docker('rm', '-f', name)
     name = f'pureftpd-test-upd-{suffix}'
     ok('update: server starts on the baseline volumes', start(image, name, home, pw, ip, work))
