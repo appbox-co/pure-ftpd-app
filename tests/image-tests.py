@@ -31,7 +31,7 @@ the host with ftplib, over plain FTP and explicit TLS:
   - a read-only user whose folder its group (1000) can write to, as Appbox's
     storage folder (770) and 775 app folders are, still downloads files only
     the group can read, but every command that changes files (STOR, APPE,
-    STOU, MKD, RMD, DELE, RNFR/RNTO, SITE CHMOD, MFMT, SITE UTIME) is refused
+    STOU, MKD, RMD, DELE, RNFR, SITE CHMOD, MFMT, SITE UTIME) is refused
     as read-only, there, below it and from a read-only user at the top, also
     for a file it owns; nothing changes, and a writable user there can upload;
   - passwords with spaces, quotes, backslashes, `$`, `*` and a leading `-e`
@@ -325,12 +325,17 @@ def login_as(ip, account, pw=None):
     return f
 
 
-def refused(fn):
+def refusal(fn):
+    """The server's 5xx reply when fn is refused, or 'allowed'."""
     try:
         fn()
-    except ftplib.error_perm:
-        return True
-    return False
+    except ftplib.error_perm as e:
+        return str(e)
+    return 'allowed'
+
+
+def refused(fn):
+    return refusal(fn) != 'allowed'
 
 
 def login_result(ip, account, pw=None):
@@ -445,15 +450,6 @@ def subuser_check(label, name, ip):
         ok(f'{label}: additional users', False, f'{type(e).__name__}: {e}')
 
 
-def refusal(fn):
-    """The server's 5xx reply when fn is refused, or 'allowed'."""
-    try:
-        fn()
-    except ftplib.error_perm as e:
-        return str(e)
-    return 'allowed'
-
-
 def tree(name, rel):
     """Owner, mode, size and mtime of everything under a folder."""
     r = docker('exec', name, 'sh', '-c', 'cd "$1" && find . -printf "%p %u:%g %m %s %T@\\n" | sort',
@@ -500,7 +496,7 @@ def group_writable_check(label, name, ip):
             'MFMT of a file it owns': lambda: f.sendcmd('MFMT 20200101000000 legacy.txt'),
             'SITE UTIME of a file it owns':
                 lambda: f.sendcmd('SITE UTIME legacy.txt 20200101000000 20200101000000 20200101000000 UTC'),
-            'RNFR/RNTO': lambda: f.rename('name.txt', 'renamed.txt'),
+            'RNFR': lambda: f.rename('name.txt', 'renamed.txt'),
             'RMD of an empty 775 folder': lambda: f.rmd('empty'),
             'DELE': lambda: f.delete('shared.txt'),
             'DELE of a file it owns': lambda: f.delete('legacy.txt'),

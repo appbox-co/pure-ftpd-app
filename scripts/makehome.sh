@@ -24,6 +24,7 @@ done
 
 # mkdir runs as the main user, so what it creates belongs to that user, and
 # it cannot create anything the main user could not, such as a folder at the
-# far end of a symlink that leads out of the FTP folder.
+# far end of a symlink that leads out of the FTP folder, or one inside a
+# folder the main user cannot write to (for example one -j made for uid 1001).
 umask 022
 setpriv --reuid=1000 --regid=1000 --clear-groups mkdir -p -- "${base}/${folder}"
