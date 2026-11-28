@@ -27,6 +27,12 @@ the host with ftplib, over plain FTP and explicit TLS:
     a user whose folder cannot be created is still added;
     a login whose folder is missing is refused instead of creating it as the
     user, and the next start creates it as 1000:1000;
+  - a read-only user whose folder its group (1000) can write to, as Appbox's
+    storage folder (770) and 775 app folders are, still downloads files only
+    the group can read, but every command that changes files (STOR, APPE,
+    STOU, MKD, RMD, DELE, RNFR/RNTO, SITE CHMOD, MFMT, SITE UTIME) is refused
+    as read-only, there, below it and from a read-only user at the top, also
+    for a file it owns; nothing changes, and a writable user there can upload;
   - BASELINE_IMAGE (the current release) re-created as IMAGE on the same
     passwd volume, as an Appbox update does, keeps the user and its login,
     and a read-only user the baseline added without creating its folder gets
@@ -423,8 +429,98 @@ def subuser_check(label, name, ip):
         ok(f'{label}: still nothing owned by uid 1001', owned_by_1001(name) == [], ' '.join(owned_by_1001(name)))
         # gatefile stays for the restart: its folder still can't be created
         # there, and the server must start anyway.
+
     except Exception as e:
         ok(f'{label}: additional users', False, f'{type(e).__name__}: {e}')
+
+
+def refusal(fn):
+    """The server's 5xx reply when fn is refused, or 'allowed'."""
+    try:
+        fn()
+    except ftplib.error_perm as e:
+        return str(e)
+    return 'allowed'
+
+
+def tree(name, rel):
+    """Owner, mode, size and mtime of everything under a folder."""
+    r = docker('exec', name, 'sh', '-c', 'cd "$1" && find . -printf "%p %u:%g %m %s %T@\\n" | sort',
+               'sh', '/home/ftpusers/default/' + rel)
+    return r.stdout
+
+
+def group_writable_check(label, name, ip):
+    """A read-only user whose folder group 1000 can write to.
+
+    Appbox's storage folder is 1000:1000 770, and apps such as ruTorrent make
+    775 folders and 664 files, so file permissions alone let a read-only user
+    (uid 1001, group 1000) write there. legacy.txt stands for a file it
+    uploaded before 1.0.52-7, which it owns.
+    """
+    root = '/home/ftpusers/default/'
+    try:
+        docker('exec', name, 'sh', '-c',
+               f'cd {root} && mkdir -p gw/app gw/empty && echo "from main" > gw/shared.txt'
+               ' && echo legacy > gw/legacy.txt && echo name > gw/name.txt'
+               ' && chown -R 1000:1000 gw && chown 1001:1000 gw/legacy.txt'
+               ' && chmod 770 gw && chmod 775 gw/app gw/empty && chmod 660 gw/shared.txt && chmod 664 gw/name.txt')
+        for account, folder in (('gategw', 'gw'), ('gatetop', '/')):
+            r = run_script(name, '/scripts/adduser.sh', account, sub_password, folder, '1')
+            ok(f'{label}: adduser.sh read-only user in {folder}', r.returncode == 0, r.stderr.strip()[-300:])
+        before = tree(name, 'gw')
+        ok(f'{label}: group-writable folder kept 1000:1000 770', owner(name, 'gw') == '1000:1000 770', owner(name, 'gw'))
+
+        f = login_as(ip, 'gategw')
+        out = io.BytesIO()
+        f.retrbinary('RETR shared.txt', out.write)
+        ok(f'{label}: read-only user downloads a file only its group can read', out.getvalue() == b'from main\n')
+        data = lambda: io.BytesIO(b'x' * 1024)
+        # Deletes come last, so that on an image without the patch each
+        # command still finds its file and is shown to succeed.
+        attempts = {
+            'STOR a new file': lambda: f.storbinary('STOR new.bin', data()),
+            'STOR over a group-writable file': lambda: f.storbinary('STOR shared.txt', data()),
+            'APPE to a file it owns': lambda: f.storbinary('APPE legacy.txt', data()),
+            'STOU': lambda: f.storbinary('STOU', data()),
+            'STOR into a 775 folder below': lambda: f.storbinary('STOR app/new.bin', data()),
+            'MKD': lambda: f.mkd('newdir'),
+            'SITE CHMOD of a file it owns': lambda: f.sendcmd('SITE CHMOD 666 legacy.txt'),
+            'MFMT of a file it owns': lambda: f.sendcmd('MFMT 20200101000000 legacy.txt'),
+            'SITE UTIME of a file it owns':
+                lambda: f.sendcmd('SITE UTIME legacy.txt 20200101000000 20200101000000 20200101000000 UTC'),
+            'RNFR/RNTO': lambda: f.rename('name.txt', 'renamed.txt'),
+            'RMD of an empty 775 folder': lambda: f.rmd('empty'),
+            'DELE': lambda: f.delete('shared.txt'),
+            'DELE of a file it owns': lambda: f.delete('legacy.txt'),
+        }
+        for what, fn in attempts.items():
+            reply = refusal(fn)
+            ok(f'{label}: read-only user refused {what} as read-only', 'read-only' in reply, reply)
+        f.quit()
+
+        f = login_as(ip, 'gatetop')
+        reply = refusal(lambda: f.storbinary('STOR /gw/top.bin', data()))
+        ok(f'{label}: read-only user at the top refused STOR into the group-writable folder', 'read-only' in reply, reply)
+        reply = refusal(lambda: f.mkd('/gw/topdir'))
+        ok(f'{label}: read-only user at the top refused MKD in the group-writable folder', 'read-only' in reply, reply)
+        f.quit()
+        after = tree(name, 'gw')
+        ok(f'{label}: nothing changed in the group-writable folder', after == before, after)
+
+        r = run_script(name, '/scripts/adduser.sh', 'gategwrw', sub_password, 'gw', '0')
+        ok(f'{label}: adduser.sh writable user in the group-writable folder', r.returncode == 0, r.stderr.strip()[-300:])
+        f = login_as(ip, 'gategwrw')
+        f.storbinary('STOR rw.bin', data())
+        f.quit()
+        ok(f'{label}: writable user uploads there', owner(name, 'gw/rw.bin').startswith('1000:1000 '), owner(name, 'gw/rw.bin'))
+    except Exception as e:
+        ok(f'{label}: group-writable folder', False, f'{type(e).__name__}: {e}')
+    finally:
+        for account in ('gategw', 'gatetop', 'gategwrw'):
+            run_script(name, '/scripts/deluser.sh', account)
+        docker('exec', name, 'rm', '-rf', root + 'gw', check=False)
+
 
 
 def restart_home_check(label, name, ip):
@@ -471,6 +567,7 @@ try:
     check('fresh', ip, tls=True)
     log_check('fresh', name, ip)
     subuser_check('fresh', name, ip)
+    group_writable_check('fresh', name, ip)
     login_timeout_check('fresh', ip)
     timed_stop('stop', name, ip)
     docker('start', name)

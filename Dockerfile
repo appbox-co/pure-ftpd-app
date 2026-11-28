@@ -32,11 +32,19 @@ RUN git clone --depth 1 --branch ${PUREFTPD_VERSION} https://github.com/jedisct1
 COPY patches/login-timeout.patch /tmp/login-timeout.patch
 RUN git apply /tmp/login-timeout.patch
 
+# readonly-uid.patch refuses uploads, new folders, deletes, renames, chmod
+# and time changes from users with uid READONLY_UID. adduser.sh and
+# moduser.sh give read-only users uid 1001 in the main user's group (1000),
+# which pure-ftpd has no read-only setting for: file permissions alone let
+# them write wherever group 1000 can, such as the Cylo's storage folder (770).
+COPY patches/readonly-uid.patch /tmp/readonly-uid.patch
+RUN git apply /tmp/readonly-uid.patch
+
 # ALWAYS_SHOW_RESOLVED_SYMLINKS lists symlinks to files and folders as what
 # they point to, which -b (--brokenclientscompat) used to do. -b also refuses
 # EPSV over IPv4 while FEAT still advertises it, which breaks clients such as
 # n8n's FTP node, so the entrypoint no longer passes it.
-RUN ./autogen.sh && CPPFLAGS="-DALWAYS_SHOW_RESOLVED_SYMLINKS -DLOGIN_TIMEOUT=60" ./configure \
+RUN ./autogen.sh && CPPFLAGS="-DALWAYS_SHOW_RESOLVED_SYMLINKS -DLOGIN_TIMEOUT=60 -DREADONLY_UID=1001" ./configure \
     --prefix=/usr \
     --sysconfdir=/etc \
     --without-humor \
