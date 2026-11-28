@@ -24,6 +24,7 @@ the host with ftplib, over plain FTP and explicit TLS:
     login, so a read-only user (uid 1001) can download but cannot upload,
     create folders or delete, and the main user can delete its folder; a
     writable user can upload; a folder that already exists keeps its owner;
+    a user whose folder cannot be created is still added;
     a login whose folder is missing is refused instead of creating it as the
     user, and the next start creates it as 1000:1000;
   - BASELINE_IMAGE (the current release) re-created as IMAGE on the same
@@ -408,6 +409,20 @@ def subuser_check(label, name, ip):
         ok(f'{label}: existing folder keeps its owner and mode', owner(name, 'legacy') == '1001:1000 700', owner(name, 'legacy'))
         run_script(name, '/scripts/deluser.sh', 'gatelegacy')
         docker('exec', name, 'rmdir', '/home/ftpusers/default/legacy')
+
+        # A folder that cannot be created (on Appbox, one directly under the
+        # host-owned top of the FTP folder) does not stop the user being added.
+        docker('exec', name, 'sh', '-c', 'echo x > /home/ftpusers/default/notafolder')
+        r = run_script(name, '/scripts/adduser.sh', 'gatefile', sub_password, 'notafolder/sub', '1')
+        shown = docker('exec', name, 'pure-pw', 'show', 'gatefile', '-f', '/etc/pure-ftpd/passwd/pureftpd.passwd',
+                       check=False)
+        ok(f'{label}: user added when its folder cannot be created', r.returncode == 0 and shown.returncode == 0,
+           r.stderr.strip()[-300:])
+        reply = login_result(ip, 'gatefile')
+        ok(f'{label}: its login is refused with 421', reply.startswith('421'), reply)
+        run_script(name, '/scripts/deluser.sh', 'gatefile')
+        docker('exec', name, 'rm', '/home/ftpusers/default/notafolder')
+        ok(f'{label}: still nothing owned by uid 1001', owned_by_1001(name) == [], ' '.join(owned_by_1001(name)))
     except Exception as e:
         ok(f'{label}: additional users', False, f'{type(e).__name__}: {e}')
 
