@@ -28,9 +28,9 @@ READ_ONLY=${4}
 
 if [[ ${READ_ONLY} == '1' ]]
     then
-    (echo ${PASSWORD}; echo ${PASSWORD}) | pure-pw useradd ${USERNAME} -f /etc/pure-ftpd/passwd/pureftpd.passwd -m -d /home/ftpusers/default/${RESTRICTED_FOLDER} -u 1001 -g 1000
+    printf '%s\n%s\n' "${PASSWORD}" "${PASSWORD}" | pure-pw useradd "${USERNAME}" -f /etc/pure-ftpd/passwd/pureftpd.passwd -m -d "/home/ftpusers/default/${RESTRICTED_FOLDER}" -u 1001 -g 1000
 else
-    (echo ${PASSWORD}; echo ${PASSWORD}) | pure-pw useradd ${USERNAME} -f /etc/pure-ftpd/passwd/pureftpd.passwd -m -d /home/ftpusers/default/${RESTRICTED_FOLDER} -u 1000 -g 1000
+    printf '%s\n%s\n' "${PASSWORD}" "${PASSWORD}" | pure-pw useradd "${USERNAME}" -f /etc/pure-ftpd/passwd/pureftpd.passwd -m -d "/home/ftpusers/default/${RESTRICTED_FOLDER}" -u 1000 -g 1000
 fi
 
 pure-pw mkdb /etc/pure-ftpd/pureftpd.pdb -f /etc/pure-ftpd/passwd/pureftpd.passwd

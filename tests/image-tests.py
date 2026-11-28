@@ -26,13 +26,16 @@ the host with ftplib, over plain FTP and explicit TLS:
     writable user can upload; a folder that already exists keeps its owner;
     a user whose folder cannot be created is still added;
     a login whose folder is missing is refused instead of creating it as the
-    user, and the next start creates it as 1000:1000;
+    user, and the next start creates it as 1000:1000; a folder reached through
+    a symlink out of the FTP folder is not created;
   - a read-only user whose folder its group (1000) can write to, as Appbox's
     storage folder (770) and 775 app folders are, still downloads files only
     the group can read, but every command that changes files (STOR, APPE,
     STOU, MKD, RMD, DELE, RNFR/RNTO, SITE CHMOD, MFMT, SITE UTIME) is refused
     as read-only, there, below it and from a read-only user at the top, also
     for a file it owns; nothing changes, and a writable user there can upload;
+  - passwords with spaces, quotes, backslashes, `$`, `*` and a leading `-e`
+    work for users added and changed by adduser.sh and moduser.sh;
   - BASELINE_IMAGE (the current release) re-created as IMAGE on the same
     passwd volume, as an Appbox update does, keeps the user and its login,
     and a read-only user the baseline added without creating its folder gets
@@ -315,10 +318,10 @@ def owner(name, rel):
     return r.stdout.strip() if r.returncode == 0 else 'missing'
 
 
-def login_as(ip, account):
+def login_as(ip, account, pw=None):
     f = ftplib.FTP(timeout=15)
     f.connect(ip, 21)
-    f.login(account, sub_password)
+    f.login(account, sub_password if pw is None else pw)
     return f
 
 
@@ -330,10 +333,10 @@ def refused(fn):
     return False
 
 
-def login_result(ip, account):
+def login_result(ip, account, pw=None):
     """'ok', or the server's reply when the login is refused."""
     try:
-        login_as(ip, account).quit()
+        login_as(ip, account, pw).quit()
         return 'ok'
     except ftplib.Error as e:
         return str(e)
@@ -430,6 +433,14 @@ def subuser_check(label, name, ip):
         # gatefile stays for the restart: its folder still can't be created
         # there, and the server must start anyway.
 
+        # makehome.sh creates folders as the main user, so a path that leaves
+        # the FTP folder through a symlink creates nothing.
+        docker('exec', name, 'ln', '-s', '/etc', '/home/ftpusers/default/escape')
+        run_script(name, '/scripts/adduser.sh', 'gateesc', sub_password, 'escape/gate-made', '1')
+        made = docker('exec', name, 'test', '-e', '/etc/gate-made', check=False).returncode == 0
+        ok(f'{label}: folder through a symlink out of the FTP folder not created', not made)
+        docker('exec', name, 'rm', '-rf', '/etc/gate-made', '/home/ftpusers/default/escape', check=False)
+        run_script(name, '/scripts/deluser.sh', 'gateesc')
     except Exception as e:
         ok(f'{label}: additional users', False, f'{type(e).__name__}: {e}')
 
@@ -522,6 +533,25 @@ def group_writable_check(label, name, ip):
         docker('exec', name, 'rm', '-rf', root + 'gw', check=False)
 
 
+def password_check(label, name, ip):
+    """Passwords the shell would split, glob or read as echo options."""
+    first, second = '-e a b*c\\d"e\'f$g', '-n 1 * 2\\t $HOME "x\''
+    try:
+        r = run_script(name, '/scripts/adduser.sh', 'gatepw', first, 'pwtest', '0')
+        ok(f'{label}: adduser.sh with special characters in the password', r.returncode == 0, r.stderr.strip()[-300:])
+        reply = login_result(ip, 'gatepw', first)
+        ok(f'{label}: login with that password', reply == 'ok', reply)
+        r = run_script(name, '/scripts/moduser.sh', 'gatepw', second, 'pwtest', '1')
+        ok(f'{label}: moduser.sh with special characters in the password', r.returncode == 0, r.stderr.strip()[-300:])
+        reply = login_result(ip, 'gatepw', second)
+        ok(f'{label}: login with the changed password', reply == 'ok', reply)
+        ok(f'{label}: old password refused after moduser.sh', login_result(ip, 'gatepw', first) != 'ok')
+    except Exception as e:
+        ok(f'{label}: special-character passwords', False, f'{type(e).__name__}: {e}')
+    finally:
+        run_script(name, '/scripts/deluser.sh', 'gatepw')
+        docker('exec', name, 'rm', '-rf', '/home/ftpusers/default/pwtest', check=False)
+
 
 def restart_home_check(label, name, ip):
     """After a restart, using the users subuser_check left behind.
@@ -568,6 +598,7 @@ try:
     log_check('fresh', name, ip)
     subuser_check('fresh', name, ip)
     group_writable_check('fresh', name, ip)
+    password_check('fresh', name, ip)
     login_timeout_check('fresh', ip)
     timed_stop('stop', name, ip)
     docker('start', name)
