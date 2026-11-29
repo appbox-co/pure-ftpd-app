@@ -3,9 +3,9 @@
 import subprocess
 import sys
 
-EXPECTED = 'repo.cylo.net/pure-ftpd:1.0.52-6'
-# The image catalogue version 1.0.52-5 runs. The upgrade test starts from it.
-CURRENT = 'repo.cylo.net/pure-ftpd@sha256:c5f758ae0320d8aeafb0c0007633ddaa2d6a9eef9f3e0e8427ddae41f2cf1cd9'
+EXPECTED = 'repo.cylo.net/pure-ftpd:1.0.52-7'
+# The image catalogue version 1.0.52-6 runs. The upgrade test starts from it.
+CURRENT = 'repo.cylo.net/pure-ftpd@sha256:ebd0a6bab1a090d2a89aa35dd85c1e5cc5e825f9bd8abaf53df6b9c770810baa'
 
 
 def require_absent(image):

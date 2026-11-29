@@ -1,0 +1,110 @@
+diff --git a/src/ftpd.c b/src/ftpd.c
+index 6f1f504..bd5f77c 100644
+--- a/src/ftpd.c
++++ b/src/ftpd.c
+@@ -2475,6 +2475,24 @@ void opendata(void)
+     alarm(MAX_SESSION_XFER_IDLE);
+ }
+ 
++/*
++ * Users logged in with uid READONLY_UID may only read. They share the main
++ * user's group so they can read group-readable files, but that group can
++ * also write wherever a folder or file is group-writable, so every command
++ * that changes files refuses them here. RNTO needs the name RNFR saved, so
++ * refusing RNFR is enough for renames. Returns 1 when it refused.
++ */
++static int refuse_readonly(void)
++{
++#ifdef READONLY_UID
++    if (authresult.uid == (uid_t) READONLY_UID) {
++        addreply_noformat(550, "Permission denied: this account is read-only");
++        return 1;
++    }
++#endif
++    return 0;
++}
++
+ #ifndef MINIMAL
+ void dochmod(char *name, mode_t mode)
+ {
+@@ -2483,6 +2501,9 @@ void dochmod(char *name, mode_t mode)
+     struct stat st2;
+     int fd = -1;
+ 
++    if (refuse_readonly() != 0) {
++        return;
++    }
+     if (nochmod != 0 && authresult.uid != (uid_t) 0) {
+         addreply(550, MSG_CHMOD_FAILED, name);
+         return;
+@@ -2545,6 +2566,9 @@ void doutime(char *name, const char * const wanted_time)
+     time_t ts;
+     struct utimbuf tb;
+ 
++    if (refuse_readonly() != 0) {
++        return;
++    }
+ # ifndef ANON_CAN_CHANGE_UTIME
+     if (guest != 0) {
+         addreply_noformat(550, MSG_ANON_CANT_CHANGE_PERMS);
+@@ -2598,6 +2622,9 @@ void doutime(char *name, const char * const wanted_time)
+ 
+ void dodele(char *name)
+ {
++    if (refuse_readonly() != 0) {
++        return;
++    }
+ #ifndef ANON_CAN_DELETE
+     if (guest != 0) {
+         addreply_noformat(550, MSG_ANON_CANT_DELETE);
+@@ -3420,6 +3447,9 @@ void domkd(char *name)
+     int overflow;
+ #endif
+ 
++    if (refuse_readonly() != 0) {
++        return;
++    }
+     if (guest != 0 && allow_anon_mkdir == 0) {
+         addreply_noformat(550, MSG_ANON_CANT_MKD);
+         return;
+@@ -3458,6 +3488,9 @@ void dormd(char *name)
+     Quota quota;
+ #endif
+ 
++    if (refuse_readonly() != 0) {
++        return;
++    }
+ #ifndef ANON_CAN_DELETE
+     if (guest != 0) {
+         addreply_noformat(550, MSG_ANON_CANT_RMD);
+@@ -3539,6 +3572,10 @@ void dostou(void)
+     struct timeval tv;
+     struct timezone tz;
+ 
++    /* before the 150 below, which tells the client to send the file */
++    if (refuse_readonly() != 0) {
++        return;
++    }
+     if (gettimeofday(&tv, &tz) != 0) {
+         error(553, MSG_TIMESTAMP_FAILURE);
+         return;
+@@ -4152,6 +4189,9 @@ void dostor(char *name, const int append, const int autorename)
+ #endif
+     const char *name2 = NULL;
+ 
++    if (refuse_readonly() != 0) {
++        goto end;
++    }
+     if (type < 1 || (type == 1 && restartat > (off_t) 1)) {
+         addreply_noformat(503, MSG_NO_ASCII_RESUME);
+         goto end;
+@@ -4501,6 +4541,9 @@ void dornfr(char *name)
+ {
+     struct stat st;
+ 
++    if (refuse_readonly() != 0) {
++        return;
++    }
+ #ifndef ANON_CAN_RENAME
+     if (guest != 0) {
+         addreply_noformat(550, MSG_ANON_CANT_RENAME);
