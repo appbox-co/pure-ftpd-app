@@ -19,6 +19,13 @@ PASSWORD=${2}
 RESTRICTED_FOLDER=${3}
 READ_ONLY=${4}
 
+# A read-only user (uid 1001, group 1000) can read the main user's files but
+# not write them, so its folder must belong to the main user before it logs in.
+# If the folder cannot be created (the top of the FTP folder belongs to the
+# host, not the container), the user is still added and can log in once the
+# folder exists.
+/scripts/makehome.sh "${RESTRICTED_FOLDER}"
+
 if [[ ${READ_ONLY} == '1' ]]
     then
     (echo ${PASSWORD}; echo ${PASSWORD}) | pure-pw useradd ${USERNAME} -f /etc/pure-ftpd/passwd/pureftpd.passwd -m -d /home/ftpusers/default/${RESTRICTED_FOLDER} -u 1001 -g 1000

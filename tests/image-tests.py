@@ -17,13 +17,26 @@ the host with ftplib, over plain FTP and explicit TLS:
     LOGIN_TIMEOUT seconds after it connected, whether it stays silent or
     sends a few bytes with no newline every few seconds; a client that logs
     in just before then, and stays idle past it, keeps its session;
+  - additional users added and changed with /scripts/adduser.sh and
+    /scripts/moduser.sh, run as cylo-serverapi runs them (docker exec as
+    root, /bin/sh -c, shell-quoted arguments): a missing folder, and any
+    missing folder above it, is created owned by 1000:1000 before the first
+    login, so a read-only user (uid 1001) can download but cannot upload,
+    create folders or delete, and the main user can delete its folder; a
+    writable user can upload; a folder that already exists keeps its owner;
+    a user whose folder cannot be created is still added;
+    a login whose folder is missing is refused instead of creating it as the
+    user, and the next start creates it as 1000:1000;
   - BASELINE_IMAGE (the current release) re-created as IMAGE on the same
-    passwd volume, as an Appbox update does, keeps the user and its login.
+    passwd volume, as an Appbox update does, keeps the user and its login,
+    and a read-only user the baseline added without creating its folder gets
+    the folder as 1000:1000 and stays read-only.
 """
 import ftplib
 import io
 import os
 import secrets
+import shlex
 import shutil
 import socket
 import ssl
@@ -38,6 +51,7 @@ suffix = secrets.token_hex(4)
 net = f'pureftpd-test-{suffix}'
 user = 'gateuser'
 password = secrets.token_hex(16)
+sub_password = secrets.token_hex(16)  # additional users
 containers, volumes = [], []
 failures = []
 LOGIN_TIMEOUT = 60  # -DLOGIN_TIMEOUT in the Dockerfile
@@ -187,7 +201,8 @@ def log_check(label, name, ip):
     ok(f'{label}: login in docker logs', logged_in in text)
     full = container_logs(name)
     ok(f'{label}: no debug lines in docker logs', '[DEBUG]' not in full)
-    ok(f'{label}: no password in docker logs', password not in full and bad not in full)
+    ok(f'{label}: no password in docker logs',
+       password not in full and bad not in full and sub_password not in full)
 
 
 def timed_stop(label, name, ip):
@@ -282,6 +297,153 @@ def login_timeout_check(label, ip):
     ok(f'{label}: login after 40s survives past the login timeout', r is True, repr(r))
 
 
+def run_script(name, script, *args):
+    """Run a user script as cylo-serverapi's execCommand does."""
+    command = ' '.join([script, *map(shlex.quote, args)])
+    return docker('exec', name, '/bin/sh', '-c', command, check=False)
+
+
+def owner(name, rel):
+    """'uid:gid mode' of a path under the FTP root, or 'missing'."""
+    r = docker('exec', name, 'stat', '-c', '%u:%g %a', '/home/ftpusers/default/' + rel, check=False)
+    return r.stdout.strip() if r.returncode == 0 else 'missing'
+
+
+def login_as(ip, account):
+    f = ftplib.FTP(timeout=15)
+    f.connect(ip, 21)
+    f.login(account, sub_password)
+    return f
+
+
+def refused(fn):
+    try:
+        fn()
+    except ftplib.error_perm:
+        return True
+    return False
+
+
+def login_result(ip, account):
+    """'ok', or the server's reply when the login is refused."""
+    try:
+        login_as(ip, account).quit()
+        return 'ok'
+    except ftplib.Error as e:
+        return str(e)
+
+
+def read_only_session(label, ip, account, name, rel, expect_file=None):
+    """Log in as a read-only user and check it can read but not write."""
+    try:
+        f = login_as(ip, account)
+        if expect_file:
+            out = io.BytesIO()
+            f.retrbinary(f'RETR {expect_file}', out.write)
+            ok(f'{label}: read-only user downloads the main user\'s file', out.getvalue() == b'from main\n')
+        ok(f'{label}: read-only user cannot upload',
+           refused(lambda: f.storbinary('STOR ro-upload.bin', io.BytesIO(secrets.token_bytes(1024)))))
+        ok(f'{label}: read-only user cannot create a folder', refused(lambda: f.mkd('ro-folder')))
+        if expect_file:
+            ok(f'{label}: read-only user cannot delete', refused(lambda: f.delete(expect_file)))
+        f.quit()
+    except Exception as e:
+        ok(f'{label}: read-only session', False, f'{type(e).__name__}: {e}')
+    ok(f'{label}: read-only folder still 1000:1000 after its login', owner(name, rel) == '1000:1000 755', owner(name, rel))
+
+
+def owned_by_1001(name):
+    r = docker('exec', name, 'find', '/home/ftpusers/default', '-uid', '1001', check=False)
+    return r.stdout.split()
+
+
+def subuser_check(label, name, ip):
+    """Additional users, as the dashboard adds and changes them."""
+    try:
+        r = run_script(name, '/scripts/adduser.sh', 'gatero', sub_password, 'shared/readonly', '1')
+        ok(f'{label}: adduser.sh read-only user', r.returncode == 0, r.stderr.strip()[-300:])
+        ok(f'{label}: missing parent created as 1000:1000', owner(name, 'shared') == '1000:1000 755', owner(name, 'shared'))
+        ok(f'{label}: read-only folder created as 1000:1000 before login',
+           owner(name, 'shared/readonly') == '1000:1000 755', owner(name, 'shared/readonly'))
+        f = connect(ip, False)
+        f.storbinary('STOR /shared/readonly/from-main.txt', io.BytesIO(b'from main\n'))
+        f.quit()
+        read_only_session(label, ip, 'gatero', name, 'shared/readonly', 'from-main.txt')
+
+        r = run_script(name, '/scripts/adduser.sh', 'gaterw', sub_password, 'writable', '0')
+        ok(f'{label}: adduser.sh writable user', r.returncode == 0, r.stderr.strip()[-300:])
+        ok(f'{label}: writable folder created as 1000:1000', owner(name, 'writable') == '1000:1000 755', owner(name, 'writable'))
+        try:
+            f = login_as(ip, 'gaterw')
+            f.storbinary('STOR rw-upload.bin', io.BytesIO(secrets.token_bytes(4096)))
+            f.quit()
+            uploaded = owner(name, 'writable/rw-upload.bin')
+            ok(f'{label}: writable user uploads as 1000:1000', uploaded.startswith('1000:1000 '), uploaded)
+        except Exception as e:
+            ok(f'{label}: writable user uploads', False, f'{type(e).__name__}: {e}')
+
+        # moduser.sh: the writable user becomes read-only in a new folder.
+        r = run_script(name, '/scripts/moduser.sh', 'gaterw', sub_password, 'shared/moved', '1')
+        ok(f'{label}: moduser.sh to read-only', r.returncode == 0, r.stderr.strip()[-300:])
+        ok(f'{label}: moduser.sh folder created as 1000:1000', owner(name, 'shared/moved') == '1000:1000 755', owner(name, 'shared/moved'))
+        read_only_session(f'{label} moduser', ip, 'gaterw', name, 'shared/moved')
+        ok(f'{label}: nothing owned by uid 1001', owned_by_1001(name) == [], ' '.join(owned_by_1001(name)))
+
+        # The main user can delete the read-only user's folder. Without -j,
+        # the read-only user's next login is refused rather than creating it.
+        f = connect(ip, False)
+        f.delete('/shared/readonly/from-main.txt')
+        f.rmd('/shared/readonly')
+        f.quit()
+        ok(f'{label}: main user deletes the read-only folder', owner(name, 'shared/readonly') == 'missing')
+        reply = login_result(ip, 'gatero')
+        ok(f'{label}: login without its folder refused with 421', reply.startswith('421'), reply)
+        ok(f'{label}: refused login does not create the folder', owner(name, 'shared/readonly') == 'missing',
+           owner(name, 'shared/readonly'))
+
+        # A folder that already exists keeps its owner and mode.
+        docker('exec', name, 'sh', '-c', 'mkdir /home/ftpusers/default/legacy'
+               ' && chown 1001:1000 /home/ftpusers/default/legacy && chmod 700 /home/ftpusers/default/legacy')
+        r = run_script(name, '/scripts/adduser.sh', 'gatelegacy', sub_password, 'legacy', '1')
+        ok(f'{label}: adduser.sh for an existing folder', r.returncode == 0, r.stderr.strip()[-300:])
+        ok(f'{label}: existing folder keeps its owner and mode', owner(name, 'legacy') == '1001:1000 700', owner(name, 'legacy'))
+        run_script(name, '/scripts/deluser.sh', 'gatelegacy')
+        docker('exec', name, 'rmdir', '/home/ftpusers/default/legacy')
+
+        # A folder that cannot be created (on Appbox, one directly under the
+        # host-owned top of the FTP folder) does not stop the user being added.
+        docker('exec', name, 'sh', '-c', 'echo x > /home/ftpusers/default/notafolder')
+        r = run_script(name, '/scripts/adduser.sh', 'gatefile', sub_password, 'notafolder/sub', '1')
+        shown = docker('exec', name, 'pure-pw', 'show', 'gatefile', '-f', '/etc/pure-ftpd/passwd/pureftpd.passwd',
+                       check=False)
+        ok(f'{label}: user added when its folder cannot be created', r.returncode == 0 and shown.returncode == 0,
+           r.stderr.strip()[-300:])
+        reply = login_result(ip, 'gatefile')
+        ok(f'{label}: its login is refused with 421', reply.startswith('421'), reply)
+        ok(f'{label}: still nothing owned by uid 1001', owned_by_1001(name) == [], ' '.join(owned_by_1001(name)))
+        # gatefile stays for the restart: its folder still can't be created
+        # there, and the server must start anyway.
+    except Exception as e:
+        ok(f'{label}: additional users', False, f'{type(e).__name__}: {e}')
+
+
+def restart_home_check(label, name, ip):
+    """After a restart, using the users subuser_check left behind.
+
+    subuser_check deleted gatero's folder shared/readonly and left gatefile,
+    whose folder notafolder/sub cannot be created. The start must have
+    re-created the first as 1000:1000 and started despite the second.
+    """
+    ok(f'{label}: start creates the missing read-only folder as 1000:1000',
+       owner(name, 'shared/readonly') == '1000:1000 755', owner(name, 'shared/readonly'))
+    read_only_session(label, ip, 'gatero', name, 'shared/readonly')
+    ok(f'{label}: nothing owned by uid 1001', owned_by_1001(name) == [], ' '.join(owned_by_1001(name)))
+    reply = login_result(ip, 'gatefile')
+    ok(f'{label}: login whose folder cannot be created still refused with 421', reply.startswith('421'), reply)
+    run_script(name, '/scripts/deluser.sh', 'gatefile')
+    docker('exec', name, 'rm', '/home/ftpusers/default/notafolder')
+
+
 def fixture(home):
     docker('run', '--rm', '--entrypoint', 'sh', '-v', f'{home}:/h', image, '-c',
            'mkdir -p /h/realdir && echo hello > /h/file.txt && echo inner > /h/realdir/inner.txt'
@@ -308,12 +470,14 @@ try:
     check('fresh', ip, tls=False)
     check('fresh', ip, tls=True)
     log_check('fresh', name, ip)
+    subuser_check('fresh', name, ip)
     login_timeout_check('fresh', ip)
     timed_stop('stop', name, ip)
     docker('start', name)
     ok('restart: server starts', wait_ready(name, ip))
     check('restart', ip, tls=False)
     log_check('restart', name, ip)
+    restart_home_check('restart', name, ip)
     docker('rm', '-f', name)
 
     # Update from the current release: same volumes, new container.
@@ -328,11 +492,26 @@ try:
         ok('baseline: login and PASV listing', True)
     except Exception as e:
         ok('baseline: login and PASV listing', False, f'{type(e).__name__}: {e}')
+    # A read-only user that an image before 1.0.52-6 added and that has not
+    # logged in yet: those images left its folder to -j. Added with pure-pw
+    # directly, so the test does not depend on the baseline's scripts.
+    r = run_script(name, '/bin/sh', '-c',
+                   'printf "%s\\n%s\\n" "$1" "$1" | pure-pw useradd gatero -f /etc/pure-ftpd/passwd/pureftpd.passwd'
+                   ' -m -d /home/ftpusers/default/shared/readonly -u 1001 -g 1000'
+                   ' && pure-pw mkdb /etc/pure-ftpd/pureftpd.pdb -f /etc/pure-ftpd/passwd/pureftpd.passwd',
+                   'sh', sub_password)
+    ok('baseline: legacy read-only user added', r.returncode == 0, r.stderr.strip()[-300:])
+    ok('baseline: its folder does not exist', owner(name, 'shared') == 'missing', owner(name, 'shared'))
     docker('rm', '-f', name)
     name = f'pureftpd-test-upd-{suffix}'
     ok('update: server starts on the baseline volumes', start(image, name, home, pw, ip, work))
     check('update', ip, tls=False)
     log_check('update', name, ip)
+    ok('update: start creates the read-only folder and its parent as 1000:1000',
+       owner(name, 'shared') == '1000:1000 755' and owner(name, 'shared/readonly') == '1000:1000 755',
+       owner(name, 'shared') + ', ' + owner(name, 'shared/readonly'))
+    read_only_session('update', ip, 'gatero', name, 'shared/readonly')
+    ok('update: nothing owned by uid 1001', owned_by_1001(name) == [], ' '.join(owned_by_1001(name)))
 except Exception as e:
     ok('test harness', False, f'{type(e).__name__}: {e}')
 finally:

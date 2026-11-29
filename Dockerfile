@@ -125,6 +125,20 @@ if [ ! -f /etc/app_configured ]; then
     touch /etc/app_configured
 fi
 
+# pure-ftpd runs without -j, so a user whose folder is missing cannot log in.
+# Create missing folders here, owned by the main user (1000:1000), for users
+# added by older images (which left the folder to -j) and for folders removed
+# since. -j created a read-only user's folder as that user (uid 1001), which
+# let it upload there and stopped the main user deleting the uploads.
+# pure-pw stores the folder as <path>/./; makehome.sh skips the "." part.
+if [ -f /etc/pure-ftpd/passwd/pureftpd.passwd ]; then
+    cut -d: -f6 /etc/pure-ftpd/passwd/pureftpd.passwd | while IFS= read -r home; do
+        case "$home" in
+            /home/ftpusers/default/*) /scripts/makehome.sh "${home#/home/ftpusers/default/}" || true ;;
+        esac
+    done
+fi
+
 # Send a pending installed callback in the background. The helper stops on a
 # rejection (e.g. 401 once the token was used or cleared) instead of retrying
 # forever, and pure-ftpd starts whatever the API answers.
@@ -152,7 +166,7 @@ done
 FTPD_ARGS="-l puredb:/etc/pure-ftpd/pureftpd.pdb"
 [ -n "$PUBLICHOST" ] && FTPD_ARGS="$FTPD_ARGS -P $PUBLICHOST"
 [ -n "$FIRST_PORT" ] && [ -n "$LAST_PORT" ] && FTPD_ARGS="$FTPD_ARGS -p $FIRST_PORT:$LAST_PORT"
-FTPD_ARGS="$FTPD_ARGS -s -A -j -Z -H -4 -E -w -D -L 200000:5 -d -c 50 -C 50"
+FTPD_ARGS="$FTPD_ARGS -s -A -Z -H -4 -E -w -D -L 200000:5 -d -c 50 -C 50"
 
 # Add TLS if certificate exists
 if [ -f /data/pureftpd.pem ]; then
